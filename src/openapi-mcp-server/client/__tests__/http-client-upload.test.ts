@@ -126,6 +126,74 @@ describe('HttpClient File Upload', () => {
     await expect(client.executeOperation(operation, params)).rejects.toThrow('Failed to read file at /nonexistent/file.txt')
   })
 
+  it('should throw error when file path is missing (falsy)', async () => {
+    const uploadPath = mockOpenApiSpec.paths['/upload']
+    if (!uploadPath?.post) {
+      throw new Error('Upload path not found in spec')
+    }
+    const operation = uploadPath.post as OpenAPIV3.OperationObject & { method: string; path: string }
+    const params = {
+      file: '', // empty string is falsy
+      description: 'Test file',
+    }
+
+    await expect(client.executeOperation(operation, params)).rejects.toThrow(
+      'File path must be provided for parameter: file',
+    )
+  })
+
+  it('should handle array of file paths', async () => {
+    const mockFileStream1 = { pipe: vi.fn() }
+    const mockFileStream2 = { pipe: vi.fn() }
+    const mockFormDataHeaders = { 'content-type': 'multipart/form-data; boundary=---456' }
+
+    vi.mocked(fs.createReadStream)
+      .mockReturnValueOnce(mockFileStream1 as any)
+      .mockReturnValueOnce(mockFileStream2 as any)
+    vi.spyOn(FormData.prototype, 'append').mockImplementation(() => {})
+    vi.spyOn(FormData.prototype, 'getHeaders').mockReturnValue(mockFormDataHeaders)
+
+    const uploadPath = mockOpenApiSpec.paths['/upload']
+    if (!uploadPath?.post) {
+      throw new Error('Upload path not found in spec')
+    }
+    const operation = uploadPath.post as OpenAPIV3.OperationObject & { method: string; path: string }
+    const params = {
+      file: ['/path/to/file1.txt', '/path/to/file2.txt'], // array of file paths
+      description: 'Multiple files',
+    }
+
+    mockApiInstance.uploadFile.mockResolvedValue({
+      data: { success: true },
+      status: 200,
+      headers: {},
+    })
+
+    await client.executeOperation(operation, params)
+
+    expect(fs.createReadStream).toHaveBeenCalledWith('/path/to/file1.txt')
+    expect(fs.createReadStream).toHaveBeenCalledWith('/path/to/file2.txt')
+    expect(FormData.prototype.append).toHaveBeenCalledWith('file', mockFileStream1)
+    expect(FormData.prototype.append).toHaveBeenCalledWith('file', mockFileStream2)
+    expect(FormData.prototype.append).toHaveBeenCalledWith('description', 'Multiple files')
+  })
+
+  it('should throw error for unsupported file type (non-string, non-array)', async () => {
+    const uploadPath = mockOpenApiSpec.paths['/upload']
+    if (!uploadPath?.post) {
+      throw new Error('Upload path not found in spec')
+    }
+    const operation = uploadPath.post as OpenAPIV3.OperationObject & { method: string; path: string }
+    const params = {
+      file: 12345, // number is not a valid file type
+      description: 'Test file',
+    }
+
+    await expect(client.executeOperation(operation, params)).rejects.toThrow(
+      'Unsupported file type: number',
+    )
+  })
+
   it('should handle multiple file uploads', async () => {
     const mockFormData = new FormData()
     const mockFileStream1 = { pipe: vi.fn() }
