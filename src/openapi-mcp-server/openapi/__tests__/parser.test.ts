@@ -1,6 +1,6 @@
 import { OpenAPIToMCPConverter } from '../parser'
 import { OpenAPIV3 } from 'openapi-types'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { JSONSchema7 as IJsonSchema } from 'json-schema'
 
 interface ToolMethod {
@@ -1538,5 +1538,794 @@ describe('OpenAPIToMCPConverter - Additional Complex Tests', () => {
     // Use the custom verification instead of direct equality
     verifyTools(tools, expected.tools)
     expect(openApiLookup).toEqual(expected.openApiLookup)
+  })
+})
+
+describe('convertToOpenAITools', () => {
+  it('should convert OpenAPI spec to OpenAI ChatCompletionTool format', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/pets': {
+          get: {
+            operationId: 'listPets',
+            summary: 'List all pets',
+            parameters: [
+              {
+                name: 'limit',
+                in: 'query',
+                schema: { type: 'integer' },
+                description: 'Max results',
+              },
+            ],
+            responses: { '200': { description: 'Success' } },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const tools = converter.convertToOpenAITools()
+
+    expect(tools).toHaveLength(1)
+    expect(tools[0].type).toBe('function')
+    expect(tools[0].function.name).toBe('listPets')
+    expect(tools[0].function.description).toContain('List all pets')
+    expect(tools[0].function.parameters).toBeDefined()
+    expect(tools[0].function.parameters?.type).toBe('object')
+  })
+
+  it('should skip non-operation entries in paths', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/pets': {
+          get: {
+            operationId: 'listPets',
+            summary: 'List pets',
+            responses: { '200': { description: 'Success' } },
+          },
+          // parameters at path level (not an operation)
+          parameters: [
+            {
+              name: 'version',
+              in: 'header',
+              schema: { type: 'string' },
+            },
+          ],
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const tools = converter.convertToOpenAITools()
+    expect(tools).toHaveLength(1)
+  })
+
+  it('should handle empty paths', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {},
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const tools = converter.convertToOpenAITools()
+    expect(tools).toHaveLength(0)
+  })
+})
+
+describe('convertToAnthropicTools', () => {
+  it('should convert OpenAPI spec to Anthropic Tool format', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/pets': {
+          post: {
+            operationId: 'createPet',
+            summary: 'Create a pet',
+            requestBody: {
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      name: { type: 'string' },
+                    },
+                  },
+                },
+              },
+            },
+            responses: { '201': { description: 'Created' } },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const tools = converter.convertToAnthropicTools()
+
+    expect(tools).toHaveLength(1)
+    expect(tools[0].name).toBe('createPet')
+    expect(tools[0].description).toContain('Create a pet')
+    expect(tools[0].input_schema).toBeDefined()
+    expect(tools[0].input_schema.type).toBe('object')
+  })
+
+  it('should handle multiple operations', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/pets': {
+          get: {
+            operationId: 'listPets',
+            summary: 'List pets',
+            responses: { '200': { description: 'OK' } },
+          },
+          post: {
+            operationId: 'createPet',
+            summary: 'Create pet',
+            responses: { '201': { description: 'Created' } },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const tools = converter.convertToAnthropicTools()
+    expect(tools).toHaveLength(2)
+    expect(tools.map(t => t.name)).toEqual(['listPets', 'createPet'])
+  })
+})
+
+describe('extractResponseType', () => {
+  it('should return null for responses with no success code', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/test': {
+          get: {
+            operationId: 'testOp',
+            responses: {
+              '400': { description: 'Bad request' },
+              '500': { description: 'Server error' },
+            },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    const method = tools.API.methods.find(m => m.name === 'testOp')
+    expect(method).toBeDefined()
+    expect(method!.returnSchema).toBeUndefined()
+  })
+
+  it('should handle image response types', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/image': {
+          get: {
+            operationId: 'getImage',
+            summary: 'Get an image',
+            responses: {
+              '200': {
+                description: 'An image',
+                content: {
+                  'image/png': {
+                    schema: { type: 'string', format: 'binary' },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    const method = tools.API.methods.find(m => m.name === 'getImage')
+    expect(method).toBeDefined()
+    expect(method!.returnSchema).toEqual({
+      type: 'string',
+      format: 'binary',
+      description: 'An image',
+    })
+  })
+
+  it('should handle jpeg response types', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/photo': {
+          get: {
+            operationId: 'getPhoto',
+            summary: 'Get a photo',
+            responses: {
+              '200': {
+                description: 'A photo',
+                content: {
+                  'image/jpeg': {
+                    schema: { type: 'string', format: 'binary' },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    const method = tools.API.methods.find(m => m.name === 'getPhoto')
+    expect(method).toBeDefined()
+    expect(method!.returnSchema).toEqual({
+      type: 'string',
+      format: 'binary',
+      description: 'A photo',
+    })
+  })
+
+  it('should fallback to string type for unknown content types', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/file': {
+          get: {
+            operationId: 'getFile',
+            summary: 'Get a file',
+            responses: {
+              '200': {
+                description: 'A file download',
+                content: {
+                  'application/octet-stream': {
+                    schema: { type: 'string', format: 'binary' },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    const method = tools.API.methods.find(m => m.name === 'getFile')
+    expect(method).toBeDefined()
+    expect(method!.returnSchema).toEqual({
+      type: 'string',
+      description: 'A file download',
+    })
+  })
+
+  it('should handle 201 and 202 success responses', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/create': {
+          post: {
+            operationId: 'createItem',
+            summary: 'Create an item',
+            responses: {
+              '201': {
+                description: 'Created',
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      properties: { id: { type: 'string' } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    const method = tools.API.methods.find(m => m.name === 'createItem')
+    expect(method).toBeDefined()
+    expect(method!.returnSchema).toBeDefined()
+    expect(method!.returnSchema!.type).toBe('object')
+  })
+
+  it('should handle response with no content', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/delete': {
+          delete: {
+            operationId: 'deleteItem',
+            summary: 'Delete an item',
+            responses: {
+              '204': {
+                description: 'Deleted successfully',
+              },
+            },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    const method = tools.API.methods.find(m => m.name === 'deleteItem')
+    expect(method).toBeDefined()
+    expect(method!.returnSchema).toBeUndefined()
+  })
+})
+
+describe('getDescription - Notion API prefix', () => {
+  it('should prefix description with "Notion | " for Notion API spec', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Notion API', version: '2025-09-03' },
+      paths: {
+        '/test': {
+          get: {
+            operationId: 'testOp',
+            summary: 'Test operation',
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    const method = tools.API.methods.find(m => m.name === 'testOp')
+    expect(method).toBeDefined()
+    expect(method!.description).toMatch(/^Notion \| /)
+    expect(method!.description).toContain('Test operation')
+  })
+
+  it('should not prefix description for non-Notion API specs', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Other API', version: '1.0.0' },
+      paths: {
+        '/test': {
+          get: {
+            operationId: 'testOp',
+            summary: 'Test operation',
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    const method = tools.API.methods.find(m => m.name === 'testOp')
+    expect(method).toBeDefined()
+    expect(method!.description).not.toMatch(/^Notion \| /)
+    expect(method!.description).toBe('Test operation')
+  })
+})
+
+describe('convertOperationToMCPMethod - edge cases', () => {
+  it('should skip operations without operationId', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/test': {
+          get: {
+            // No operationId
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      },
+    }
+
+    const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    expect(tools.API.methods).toHaveLength(0)
+    consoleSpy.mockRestore()
+  })
+
+  it('should use description when summary is not available', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/test': {
+          get: {
+            operationId: 'testOp',
+            description: 'A detailed description',
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    const method = tools.API.methods.find(m => m.name === 'testOp')
+    expect(method).toBeDefined()
+    expect(method!.description).toContain('A detailed description')
+  })
+
+  it('should handle request body that is not an object schema', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/test': {
+          post: {
+            operationId: 'testOp',
+            summary: 'Test',
+            requestBody: {
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'array',
+                    items: { type: 'string' },
+                  },
+                },
+              },
+            },
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    const method = tools.API.methods.find(m => m.name === 'testOp')
+    expect(method).toBeDefined()
+    expect(method!.inputSchema.properties).toHaveProperty('body')
+    expect(method!.inputSchema.required).toContain('body')
+  })
+
+  it('should handle null path items gracefully', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/test': undefined as any,
+        '/real': {
+          get: {
+            operationId: 'realOp',
+            summary: 'Real operation',
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    expect(tools.API.methods).toHaveLength(1)
+    expect(tools.API.methods[0].name).toBe('realOp')
+  })
+})
+
+describe('resolveParameter - $ref that fails to resolve', () => {
+  it('should skip parameter when $ref cannot be resolved', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/test': {
+          get: {
+            operationId: 'testOp',
+            summary: 'Test',
+            parameters: [
+              { $ref: '#/components/parameters/NonExistent' } as any,
+            ],
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    const method = tools.API.methods.find(m => m.name === 'testOp')
+    expect(method).toBeDefined()
+    // The unresolvable param should be skipped
+    expect(Object.keys(method!.inputSchema.properties!)).toHaveLength(0)
+  })
+})
+
+describe('error responses in description', () => {
+  it('should include error responses in method description', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/test': {
+          get: {
+            operationId: 'testOp',
+            summary: 'Test operation',
+            responses: {
+              '200': { description: 'OK' },
+              '400': { description: 'Bad request input' },
+              '500': { description: 'Server error' },
+            },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    const method = tools.API.methods.find(m => m.name === 'testOp')
+    expect(method).toBeDefined()
+    expect(method!.description).toContain('Error Responses:')
+    expect(method!.description).toContain('400: Bad request input')
+    expect(method!.description).toContain('500: Server error')
+  })
+
+  it('should include error responses with unresolvable $ref', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/test': {
+          get: {
+            operationId: 'testOp',
+            summary: 'Test operation',
+            responses: {
+              '200': { description: 'OK' },
+              '404': { $ref: '#/components/responses/NotFound' } as any,
+            },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    const method = tools.API.methods.find(m => m.name === 'testOp')
+    expect(method).toBeDefined()
+    // The error response with unresolvable $ref should still be included but with empty description
+    expect(method!.description).toContain('Error Responses:')
+    expect(method!.description).toContain('404:')
+  })
+})
+
+describe('resolveResponse - $ref that fails to resolve', () => {
+  it('should return null when response $ref cannot be resolved', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/test': {
+          get: {
+            operationId: 'testOp',
+            summary: 'Test',
+            responses: {
+              '200': { $ref: '#/components/responses/NonExistent' } as any,
+            },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    const method = tools.API.methods.find(m => m.name === 'testOp')
+    expect(method).toBeDefined()
+    // returnSchema should be null since the $ref can't be resolved
+    expect(method!.returnSchema).toBeUndefined()
+  })
+})
+
+describe('resolveRequestBody - $ref resolution', () => {
+  it('should return null when requestBody $ref cannot be resolved', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/test': {
+          post: {
+            operationId: 'testOp',
+            summary: 'Test',
+            requestBody: { $ref: '#/components/requestBodies/NonExistent' } as any,
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    const method = tools.API.methods.find(m => m.name === 'testOp')
+    expect(method).toBeDefined()
+    // Should still create the tool, just without request body params
+    expect(method!.inputSchema.properties).toEqual({})
+  })
+
+  it('should resolve requestBody $ref successfully when component exists', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/test': {
+          post: {
+            operationId: 'testOp',
+            summary: 'Test',
+            requestBody: { $ref: '#/components/requestBodies/TestBody' } as any,
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      },
+      components: {
+        requestBodies: {
+          TestBody: {
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    name: { type: 'string' },
+                  },
+                  required: ['name'],
+                },
+              },
+            },
+          },
+        },
+      } as any,
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    const method = tools.API.methods.find(m => m.name === 'testOp')
+    expect(method).toBeDefined()
+    expect(method!.inputSchema.properties!['name']).toBeDefined()
+    expect(method!.inputSchema.required).toContain('name')
+  })
+})
+
+describe('extractResponseType - image response', () => {
+  it('should return binary string schema for image/png response', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/image': {
+          get: {
+            operationId: 'getImage',
+            summary: 'Get image',
+            responses: {
+              '200': {
+                description: 'A PNG image',
+                content: {
+                  'image/png': {
+                    schema: { type: 'string', format: 'binary' },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    const method = tools.API.methods.find(m => m.name === 'getImage')
+    expect(method).toBeDefined()
+    expect(method!.returnSchema).toBeDefined()
+    expect(method!.returnSchema!.type).toBe('string')
+    expect(method!.returnSchema!.format).toBe('binary')
+    expect(method!.returnSchema!.description).toBe('A PNG image')
+  })
+
+  it('should return string schema for unknown content type', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/file': {
+          get: {
+            operationId: 'getFile',
+            summary: 'Get file',
+            responses: {
+              '200': {
+                description: 'A text file',
+                content: {
+                  'text/plain': {
+                    schema: { type: 'string' },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    const method = tools.API.methods.find(m => m.name === 'getFile')
+    expect(method).toBeDefined()
+    expect(method!.returnSchema).toBeDefined()
+    expect(method!.returnSchema!.type).toBe('string')
+    expect(method!.returnSchema!.description).toBe('A text file')
+  })
+})
+
+describe('convertOperationToMCPMethod - non-object request body', () => {
+  it('should put non-object request body under "body" key', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/raw': {
+          post: {
+            operationId: 'postRaw',
+            summary: 'Post raw data',
+            requestBody: {
+              content: {
+                'application/json': {
+                  schema: { type: 'string' },
+                },
+              },
+            },
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { tools } = converter.convertToMCPTools()
+    const method = tools.API.methods.find(m => m.name === 'postRaw')
+    expect(method).toBeDefined()
+    expect(method!.inputSchema.properties!['body']).toBeDefined()
+    expect(method!.inputSchema.required).toContain('body')
+  })
+})
+
+describe('convertToMCPTools - zip output', () => {
+  it('should return zip mapping of tool names to openApi and mcp definitions', () => {
+    const spec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/test': {
+          get: {
+            operationId: 'testOp',
+            summary: 'Test operation',
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      },
+    }
+
+    const converter = new OpenAPIToMCPConverter(spec)
+    const { zip } = converter.convertToMCPTools()
+
+    expect(zip).toBeDefined()
+    const key = Object.keys(zip)[0]
+    expect(key).toBe('API-testOp')
+    expect(zip[key].openApi).toBeDefined()
+    expect(zip[key].openApi.method).toBe('get')
+    expect(zip[key].mcp).toBeDefined()
+    expect(zip[key].mcp.name).toBe('testOp')
   })
 })

@@ -4,8 +4,16 @@ import { HttpClient } from '../../client/http-client'
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest'
 
-// Mock the dependencies
-vi.mock('../../client/http-client')
+// Mock the dependencies - preserve real HttpClientError for instanceof checks
+vi.mock('../../client/http-client', async () => {
+  const actual = await vi.importActual<typeof import('../../client/http-client')>('../../client/http-client')
+  const MockHttpClient = vi.fn()
+  MockHttpClient.prototype.executeOperation = vi.fn()
+  return {
+    ...actual,
+    HttpClient: MockHttpClient,
+  }
+})
 vi.mock('@modelcontextprotocol/sdk/server/index.js')
 
 describe('MCPProxy', () => {
@@ -473,6 +481,310 @@ describe('MCPProxy', () => {
           query: 'hello world',
           filter: '{ not valid json }',
         },
+      )
+    })
+  })
+
+  describe('constructor - base URL validation', () => {
+    it('should throw error when no base URL is found in OpenAPI spec', () => {
+      const specWithoutServers: OpenAPIV3.Document = {
+        openapi: '3.0.0',
+        info: { title: 'Test API', version: '1.0.0' },
+        paths: {},
+      }
+
+      expect(() => new MCPProxy('test-proxy', specWithoutServers)).toThrow(
+        'No base URL found in OpenAPI spec',
+      )
+    })
+
+    it('should throw error when servers array is empty', () => {
+      const specWithEmptyServers: OpenAPIV3.Document = {
+        openapi: '3.0.0',
+        info: { title: 'Test API', version: '1.0.0' },
+        servers: [],
+        paths: {},
+      }
+
+      expect(() => new MCPProxy('test-proxy', specWithEmptyServers)).toThrow()
+    })
+  })
+
+  describe('callTool handler - HttpClientError handling', () => {
+    it('should return structured error for HttpClientError with object data', async () => {
+      const { HttpClientError } = await import('../../client/http-client')
+      const httpError = new HttpClientError('Not Found', 404, {
+        object: 'error',
+        status: 404,
+        code: 'object_not_found',
+        message: 'Could not find page',
+      })
+
+      ;(HttpClient.prototype.executeOperation as ReturnType<typeof vi.fn>).mockRejectedValue(httpError)
+
+      ;(proxy as any).openApiLookup = {
+        'API-getPage': {
+          operationId: 'getPage',
+          responses: { '200': { description: 'Success' } },
+          method: 'get',
+          path: '/pages/{page_id}',
+        },
+      }
+
+      const server = (proxy as any).server
+      const handlers = server.setRequestHandler.mock.calls.flatMap((x: unknown[]) => x).filter((x: unknown) => typeof x === 'function')
+      const callToolHandler = handlers[1]
+
+      const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      const result = await callToolHandler({
+        params: {
+          name: 'API-getPage',
+          arguments: { page_id: 'test-id' },
+        },
+      })
+
+      expect(result.content[0].type).toBe('text')
+      const parsed = JSON.parse(result.content[0].text)
+      // The data object's status: 404 overrides the status: 'error' from spread
+      expect(parsed.status).toBe(404)
+      expect(parsed.code).toBe('object_not_found')
+      expect(parsed.object).toBe('error')
+      consoleSpy.mockRestore()
+    })
+
+    it('should return structured error for HttpClientError with non-object data', async () => {
+      const { HttpClientError } = await import('../../client/http-client')
+      const httpError = new HttpClientError('Internal Server Error', 500, 'Something went wrong')
+
+      ;(HttpClient.prototype.executeOperation as ReturnType<typeof vi.fn>).mockRejectedValue(httpError)
+
+      ;(proxy as any).openApiLookup = {
+        'API-getPage': {
+          operationId: 'getPage',
+          responses: { '200': { description: 'Success' } },
+          method: 'get',
+          path: '/pages/{page_id}',
+        },
+      }
+
+      const server = (proxy as any).server
+      const handlers = server.setRequestHandler.mock.calls.flatMap((x: unknown[]) => x).filter((x: unknown) => typeof x === 'function')
+      const callToolHandler = handlers[1]
+
+      const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      const result = await callToolHandler({
+        params: {
+          name: 'API-getPage',
+          arguments: { page_id: 'test-id' },
+        },
+      })
+
+      const parsed = JSON.parse(result.content[0].text)
+      expect(parsed.status).toBe('error')
+      expect(parsed.data).toBe('Something went wrong')
+      consoleSpy.mockRestore()
+    })
+
+    it('should rethrow non-HttpClientError errors', async () => {
+      const genericError = new Error('Network failure')
+      ;(HttpClient.prototype.executeOperation as ReturnType<typeof vi.fn>).mockRejectedValue(genericError)
+
+      ;(proxy as any).openApiLookup = {
+        'API-getPage': {
+          operationId: 'getPage',
+          responses: { '200': { description: 'Success' } },
+          method: 'get',
+          path: '/pages/{page_id}',
+        },
+      }
+
+      const server = (proxy as any).server
+      const handlers = server.setRequestHandler.mock.calls.flatMap((x: unknown[]) => x).filter((x: unknown) => typeof x === 'function')
+      const callToolHandler = handlers[1]
+
+      const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      await expect(
+        callToolHandler({
+          params: {
+            name: 'API-getPage',
+            arguments: { page_id: 'test-id' },
+          },
+        }),
+      ).rejects.toThrow('Network failure')
+      consoleSpy.mockRestore()
+    })
+
+    it('should handle HttpClientError with nested response data', async () => {
+      const { HttpClientError } = await import('../../client/http-client')
+      const httpError = new HttpClientError('Bad Request', 400, {
+        response: {
+          data: {
+            object: 'error',
+            message: 'Nested error data',
+          },
+        },
+      })
+
+      ;(HttpClient.prototype.executeOperation as ReturnType<typeof vi.fn>).mockRejectedValue(httpError)
+
+      ;(proxy as any).openApiLookup = {
+        'API-createPage': {
+          operationId: 'createPage',
+          responses: { '200': { description: 'Success' } },
+          method: 'post',
+          path: '/pages',
+        },
+      }
+
+      const server = (proxy as any).server
+      const handlers = server.setRequestHandler.mock.calls.flatMap((x: unknown[]) => x).filter((x: unknown) => typeof x === 'function')
+      const callToolHandler = handlers[1]
+
+      const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      const result = await callToolHandler({
+        params: {
+          name: 'API-createPage',
+          arguments: {},
+        },
+      })
+
+      const parsed = JSON.parse(result.content[0].text)
+      expect(parsed.status).toBe('error')
+      expect(parsed.object).toBe('error')
+      expect(parsed.message).toBe('Nested error data')
+      consoleSpy.mockRestore()
+    })
+  })
+
+  describe('getServer', () => {
+    it('should return the internal MCP server instance', () => {
+      const server = proxy.getServer()
+      expect(server).toBeDefined()
+      expect(server).toBe((proxy as any).server)
+    })
+  })
+
+  describe('operationIdToTitle', () => {
+    it('should convert camelCase to title case', () => {
+      const operationIdToTitle = (proxy as any).operationIdToTitle.bind(proxy)
+      expect(operationIdToTitle('createDatabase')).toBe('Create Database')
+      expect(operationIdToTitle('retrieveAPage')).toBe('Retrieve A Page')
+    })
+
+    it('should handle hyphenated operation IDs', () => {
+      const operationIdToTitle = (proxy as any).operationIdToTitle.bind(proxy)
+      expect(operationIdToTitle('retrieve-a-database')).toBe('Retrieve A Database')
+    })
+
+    it('should handle underscored operation IDs', () => {
+      const operationIdToTitle = (proxy as any).operationIdToTitle.bind(proxy)
+      expect(operationIdToTitle('create_page')).toBe('Create Page')
+    })
+
+    it('should handle consecutive uppercase letters', () => {
+      const operationIdToTitle = (proxy as any).operationIdToTitle.bind(proxy)
+      expect(operationIdToTitle('getHTTPResponse')).toBe('Get HTTP Response')
+    })
+  })
+
+  describe('listTools handler - annotations', () => {
+    it('should set readOnlyHint for GET operations', async () => {
+      const specWithGet: OpenAPIV3.Document = {
+        openapi: '3.0.0',
+        servers: [{ url: 'http://localhost:3000' }],
+        info: { title: 'Test API', version: '1.0.0' },
+        paths: {
+          '/test': {
+            get: {
+              operationId: 'getTest',
+              responses: { '200': { description: 'Success' } },
+            },
+          },
+        },
+      }
+
+      const readProxy = new MCPProxy('test-proxy', specWithGet)
+      const server = (readProxy as any).server
+      const listToolsHandler = server.setRequestHandler.mock.calls[0].filter((x: unknown) => typeof x === 'function')[0]
+      const result = await listToolsHandler()
+
+      const tool = result.tools[0]
+      expect(tool.annotations).toBeDefined()
+      expect(tool.annotations.readOnlyHint).toBe(true)
+      expect(tool.annotations.destructiveHint).toBeUndefined()
+    })
+
+    it('should set destructiveHint for non-GET operations', async () => {
+      const specWithPost: OpenAPIV3.Document = {
+        openapi: '3.0.0',
+        servers: [{ url: 'http://localhost:3000' }],
+        info: { title: 'Test API', version: '1.0.0' },
+        paths: {
+          '/test': {
+            post: {
+              operationId: 'createTest',
+              responses: { '200': { description: 'Success' } },
+            },
+          },
+        },
+      }
+
+      const writeProxy = new MCPProxy('test-proxy', specWithPost)
+      const server = (writeProxy as any).server
+      const listToolsHandler = server.setRequestHandler.mock.calls[0].filter((x: unknown) => typeof x === 'function')[0]
+      const result = await listToolsHandler()
+
+      const tool = result.tools[0]
+      expect(tool.annotations).toBeDefined()
+      expect(tool.annotations.destructiveHint).toBe(true)
+      expect(tool.annotations.readOnlyHint).toBeUndefined()
+    })
+
+    it('should include a title annotation', async () => {
+      const server = (proxy as any).server
+      const listToolsHandler = server.setRequestHandler.mock.calls[0].filter((x: unknown) => typeof x === 'function')[0]
+      const result = await listToolsHandler()
+
+      const tool = result.tools[0]
+      expect(tool.annotations).toBeDefined()
+      expect(tool.annotations.title).toBeDefined()
+      expect(typeof tool.annotations.title).toBe('string')
+    })
+  })
+
+  describe('callTool handler - null arguments', () => {
+    it('should handle null/undefined arguments gracefully', async () => {
+      const mockResponse = {
+        data: { success: true },
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+      }
+      ;(HttpClient.prototype.executeOperation as ReturnType<typeof vi.fn>).mockResolvedValue(mockResponse)
+
+      ;(proxy as any).openApiLookup = {
+        'API-listPages': {
+          operationId: 'listPages',
+          responses: { '200': { description: 'Success' } },
+          method: 'get',
+          path: '/pages',
+        },
+      }
+
+      const server = (proxy as any).server
+      const handlers = server.setRequestHandler.mock.calls.flatMap((x: unknown[]) => x).filter((x: unknown) => typeof x === 'function')
+      const callToolHandler = handlers[1]
+
+      const result = await callToolHandler({
+        params: {
+          name: 'API-listPages',
+          arguments: undefined,
+        },
+      })
+
+      expect(result.content[0].type).toBe('text')
+      expect(HttpClient.prototype.executeOperation).toHaveBeenCalledWith(
+        expect.anything(),
+        {},
       )
     })
   })

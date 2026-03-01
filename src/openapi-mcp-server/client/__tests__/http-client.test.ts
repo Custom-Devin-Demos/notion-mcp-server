@@ -531,4 +531,108 @@ describe('HttpClient', () => {
     // Additional check to ensure headers are correctly processed
     expect(response.headers.get('content-type')).toBe('application/json')
   })
+
+  it('should move all body params to URL params when no requestBody is defined', async () => {
+    const noBodySpec: OpenAPIV3.Document = {
+      openapi: '3.0.0',
+      info: { title: 'Test API', version: '1.0.0' },
+      paths: {
+        '/search': {
+          get: {
+            operationId: 'testOperation',
+            responses: {
+              '200': { description: 'Success' },
+            },
+          },
+        },
+      },
+    }
+
+    const mockAxiosInstance = {
+      testOperation: vi.fn().mockResolvedValue({
+        data: { success: true },
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    }
+
+    mockInit.mockResolvedValue(mockAxiosInstance)
+
+    const client = new HttpClient({ baseUrl: 'http://test.com' }, noBodySpec)
+    const operation = noBodySpec.paths['/search']?.get as OpenAPIV3.OperationObject & { method: string; path: string }
+
+    await client.executeOperation(operation, {
+      q: 'test query',
+      page: 1,
+    })
+
+    // When there's no requestBody, all params should go to URL parameters
+    expect(mockAxiosInstance.testOperation).toHaveBeenCalledWith(
+      { q: 'test query', page: 1 },
+      undefined,
+      { headers: { 'Content-Type': null } },
+    )
+  })
+
+  it('should rethrow non-response errors', async () => {
+    const networkError = new Error('Network timeout')
+
+    const mockAxiosInstance = {
+      testOperation: vi.fn().mockRejectedValue(networkError),
+    }
+
+    mockInit.mockResolvedValue(mockAxiosInstance)
+
+    const client = new HttpClient(mockConfig, mockOpenApiSpec)
+    const operation = mockOpenApiSpec.paths['/test']?.post
+
+    await expect(
+      client.executeOperation(operation as OpenAPIV3.OperationObject & { method: string; path: string }, {}),
+    ).rejects.toThrow('Network timeout')
+  })
+
+  it('should set Content-Type to null for requests with empty body', async () => {
+    const mockAxiosInstance = {
+      testOperation: vi.fn().mockResolvedValue({
+        data: {},
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    }
+
+    mockInit.mockResolvedValue(mockAxiosInstance)
+
+    const client = new HttpClient(mockConfig, mockOpenApiSpec)
+    const operation = mockOpenApiSpec.paths['/test']?.post as OpenAPIV3.OperationObject & { method: string; path: string }
+
+    await client.executeOperation(operation, {
+      queryParam: 'q1',
+      pathParam: 'p1',
+    })
+
+    // When all params are path/query with no body left, Content-Type should be null
+    expect(mockAxiosInstance.testOperation).toHaveBeenCalledWith(
+      { queryParam: 'q1', pathParam: 'p1' },
+      undefined,
+      { headers: { 'Content-Type': null } },
+    )
+  })
+})
+
+describe('HttpClientError', () => {
+  it('should create an error with correct properties', () => {
+    const error = new HttpClientError('Not Found', 404, { message: 'Resource not found' })
+    expect(error).toBeInstanceOf(Error)
+    expect(error.name).toBe('HttpClientError')
+    expect(error.message).toBe('404 Not Found')
+    expect(error.status).toBe(404)
+    expect(error.data).toEqual({ message: 'Resource not found' })
+  })
+
+  it('should include headers when provided', () => {
+    const headers = new Headers({ 'content-type': 'application/json' })
+    const error = new HttpClientError('Bad Request', 400, {}, headers)
+    expect(error.headers).toBeDefined()
+    expect(error.headers!.get('content-type')).toBe('application/json')
+  })
 })
